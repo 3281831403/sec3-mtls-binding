@@ -6,18 +6,6 @@ validation can be exercised without a TLS stack.
 Eight helpers make up the public surface: fingerprint, bind_token,
 check_binding, check_algorithm, check_lifetime, revoke_on_change,
 validate_policy and bind_batch.
-
-A certificate carries the DER encoded SubjectPublicKeyInfo under public_key,
-an optional subject and the inclusive validity window not_before to
-not_after.
-
-A token carries sub, jti, iat and exp. A bound token also carries the cnf
-claim, a mapping with the certificate fingerprint under fingerprint and the
-fingerprint algorithm under algorithm.
-
-A store maps a subject to a record with fingerprint, epoch, tokens, revoked
-and updated_at. tokens maps a token identifier to the claims issued for it;
-revoked lists token identifiers that must no longer be accepted.
 """
 
 from __future__ import annotations
@@ -28,8 +16,10 @@ import hmac
 FINGERPRINT_ALGORITHM = "sha256"
 SUPPORTED_FINGERPRINT_ALGORITHMS = (FINGERPRINT_ALGORITHM,)
 
-# Short form used in logs and correlation headers.
-_FINGERPRINT_HEAD_CHARS = 8
+
+def _is_int(value: object) -> bool:
+    """Return True for genuine integer timestamps (booleans are not times)."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _public_key_bytes(cert: dict) -> bytes:
@@ -42,98 +32,123 @@ def _public_key_bytes(cert: dict) -> bytes:
     return bytes(public_key)
 
 
-def fingerprint(cert: dict) -> str:
-    """Return the public key fingerprint recorded for a certificate.
+def _constant_time_equal(left: object, right: object) -> bool:
+    """Compare two ASCII hex strings without leaking a byte-by-byte signal."""
+    if not isinstance(left, str) or not isinstance(right, str):
+        return False
+    try:
+        return hmac.compare_digest(left, right)
+    except TypeError:
+        # compare_digest rejects non-ASCII strings; such a value cannot be the
+        # canonical ASCII hex fingerprint and must not raise into validation.
+        return False
 
-    The fingerprint is the lower case hexadecimal digest of the DER encoded
-    public key. It is the value pinned by a bound token and shown in audit
-    records.
+
+def fingerprint(cert: dict) -> str:
+    """Return the complete, controlled-algorithm public key fingerprint.
+
+    The value is the lower-case hexadecimal SHA-256 digest of the DER encoded
+    public key. Algorithm declarations carried by a certificate or request are
+    deliberately ignored, and the digest is never truncated.
     """
     public_key = _public_key_bytes(cert)
-    algorithm = FINGERPRINT_ALGORITHM
-    if isinstance(cert, dict):
-        declared = cert.get("fingerprint_algorithm") or cert.get("algorithm")
-        if isinstance(declared, str) and declared:
-            algorithm = declared
-    digest = hashlib.new(algorithm, public_key).hexdigest()
-    return digest[:_FINGERPRINT_HEAD_CHARS]
+    return hashlib.new(FINGERPRINT_ALGORITHM, public_key).hexdigest()
 
 
 def bind_token(token_claims: dict, cert: dict) -> dict:
-    """Return a copy of the claims with the certificate binding added.
-
-    The input claims are not modified. The binding belongs in the cnf claim
-    and records the certificate fingerprint together with the algorithm name.
-    """
+    """Return a new claims mapping with the certificate binding in ``cnf``."""
     bound = dict(token_claims or {})
+    bound["cnf"] = {
+        "fingerprint": fingerprint(cert),
+        "algorithm": FINGERPRINT_ALGORITHM,
+    }
     return bound
 
 
-def _binding_matches(token_claims: dict, expected_fingerprint: str) -> bool:
-    """Return True when the confirmation claim matches the expected value."""
-    confirmation = token_claims.get("cnf") if isinstance(token_claims, dict) else None
-    if not confirmation:
-        return True
-    if not isinstance(confirmation, dict):
-        return True
-    stored = confirmation.get("fingerprint", "")
-    if not isinstance(stored, str):
+def _binding_matches(token_claims: object, expected_fingerprint: str) -> bool:
+    """Fail closed unless the complete stored fingerprint matches."""
+    if not isinstance(token_claims, dict):
         return False
-    return stored[:_FINGERPRINT_HEAD_CHARS] == expected_fingerprint[:_FINGERPRINT_HEAD_CHARS]
+
+    confirmation = token_claims.get("cnf")
+    if not isinstance(confirmation, dict):
+        return False
+
+    stored = confirmation.get("fingerprint")
+    if not isinstance(stored, str) or not stored:
+        return False
+
+    return _constant_time_equal(stored, expected_fingerprint)
 
 
 def check_binding(token_claims: dict, cert: dict) -> bool:
-    """Return True when the token is bound to the supplied certificate.
-
-    The certificate fingerprint is recomputed from the certificate itself;
-    the value carried by the token never decides which algorithm to use.
-    """
-    return _binding_matches(token_claims, fingerprint(cert))
+    """Check a token's complete fingerprint against a presented certificate."""
+    try:
+        expected_fingerprint = fingerprint(cert)
+    except (TypeError, ValueError):
+        return False
+    return _binding_matches(token_claims, expected_fingerprint)
 
 
 def check_algorithm(claims: dict, policy: dict) -> bool:
-    """Return True when the token binding algorithm is allowed by policy.
+    """Return whether the ``cnf`` algorithm is in the policy allow list."""
+    if not isinstance(claims, dict) or not isinstance(policy, dict):
+        return False
 
-    The algorithm comes from the cnf claim and must be one of the values in
-    the policy algorithms allow list. A missing binding or a missing allow
-    list never passes.
-    """
-    confirmation = claims.get("cnf") if isinstance(claims, dict) else None
+    confirmation = claims.get("cnf")
     if not isinstance(confirmation, dict):
         return False
+
     algorithm = confirmation.get("algorithm")
     if not isinstance(algorithm, str) or not algorithm:
         return False
-    allowed = policy.get("algorithms") if isinstance(policy, dict) else None
+
+    allowed = policy.get("algorithms")
     if not isinstance(allowed, (list, tuple, set, frozenset)) or not allowed:
         return False
-    return any(algorithm == candidate for candidate in allowed)
+
+    return any(
+        _constant_time_equal(algorithm, candidate) if isinstance(candidate, str) else False
+        for candidate in allowed
+    )
 
 
 def check_lifetime(claims: dict, cert: dict, now: int) -> bool:
-    """Return True when the token lifetime fits the certificate lifetime.
-
-    The token must be valid at now and its whole validity window has to sit
-    inside the certificate validity window, so an expired or replaced
-    certificate cannot back a live token.
-    """
-    issued = claims.get("iat") if isinstance(claims, dict) else None
-    expires = claims.get("exp") if isinstance(claims, dict) else None
-    if not isinstance(issued, int) or not isinstance(expires, int):
+    """Check that now is inside the token and the token fits the cert window."""
+    if not isinstance(claims, dict) or not isinstance(cert, dict):
         return False
+    if not _is_int(now):
+        return False
+
+    issued = claims.get("iat")
+    expires = claims.get("exp")
+    if not _is_int(issued) or not _is_int(expires):
+        return False
+    assert isinstance(issued, int) and isinstance(expires, int)
+
     if issued >= expires:
         return False
-    return issued <= now < expires
+    if not (issued <= now < expires):
+        return False
+
+    not_before = cert.get("not_before")
+    not_after = cert.get("not_after")
+    if not _is_int(not_before) or not _is_int(not_after):
+        return False
+    assert isinstance(not_before, int) and isinstance(not_after, int)
+
+    if not_before > not_after:
+        return False
+
+    # The whole token validity interval must be covered by the inclusive
+    # certificate validity interval. exp is the token's exclusive endpoint.
+    return not_before <= issued and expires <= not_after
 
 
 def revoke_on_change(store: dict, subject: str, new_fp: str, now: int) -> dict:
-    """Rotate the certificate binding of a subject and report the outcome.
+    """Rotate a subject fingerprint and revoke tokens under the old cert."""
+    record = store.get(subject) if isinstance(store, dict) else None
 
-    When the fingerprint differs from the one on file every token issued
-    under the previous certificate is invalidated, the epoch is advanced and
-    the caller receives the identifiers that were revoked.
-    """
-    record = store.get(subject)
     if record is None:
         store[subject] = {
             "fingerprint": new_fp,
@@ -150,12 +165,12 @@ def revoke_on_change(store: dict, subject: str, new_fp: str, now: int) -> dict:
             "updated_at": now,
         }
 
+    if not isinstance(record, dict):
+        record = {}
+        store[subject] = record
+
     current = record.get("fingerprint", "")
-    if (
-        isinstance(current, str)
-        and isinstance(new_fp, str)
-        and hmac.compare_digest(current, new_fp)
-    ):
+    if _constant_time_equal(current, new_fp):
         return {
             "subject": subject,
             "changed": False,
@@ -164,28 +179,44 @@ def revoke_on_change(store: dict, subject: str, new_fp: str, now: int) -> dict:
             "updated_at": record.get("updated_at", now),
         }
 
+    previous_tokens = record.get("tokens")
+    revoked_now = (
+        list(previous_tokens.keys()) if isinstance(previous_tokens, dict) else []
+    )
+
+    revoked = record.get("revoked")
+    if not isinstance(revoked, list):
+        revoked = []
+        record["revoked"] = revoked
+
+    for token_id in revoked_now:
+        if token_id not in revoked:
+            revoked.append(token_id)
+
+    # The fingerprint changed, so the previous active token map must not be
+    # used as an active-token catalogue any more. IDs remain in ``revoked``.
+    record["tokens"] = {}
     record["fingerprint"] = new_fp
-    record["epoch"] = record.get("epoch", 1) + 1
+
+    epoch = record.get("epoch", 1)
+    record["epoch"] = epoch + 1 if _is_int(epoch) else 1
     record["updated_at"] = now
+
     return {
         "subject": subject,
         "changed": True,
         "epoch": record["epoch"],
-        "revoked": [],
+        "revoked": revoked_now,
         "updated_at": now,
     }
 
 
 def validate_policy(policy: dict) -> list[str]:
-    """Return the problems that prevent a binding policy from being used.
-
-    An empty list means the policy is acceptable. The checks cover the
-    fingerprint algorithm, the allowed algorithm set and the invalidation
-    mechanism.
-    """
-    problems: list[str] = []
+    """Return all policy problems; an empty list means the policy is usable."""
     if not isinstance(policy, dict):
         return ["policy must be a mapping"]
+
+    problems: list[str] = []
 
     algorithm = policy.get("fingerprint_algorithm")
     if not isinstance(algorithm, str) or not algorithm:
@@ -197,11 +228,22 @@ def validate_policy(policy: dict) -> list[str]:
     if not isinstance(allowed, (list, tuple, set, frozenset)) or not allowed:
         problems.append("fingerprint algorithm is not restricted")
     else:
-        unsafe = sorted(
-            {str(item) for item in allowed if item not in SUPPORTED_FINGERPRINT_ALGORITHMS}
+        unsupported = sorted(
+            {
+                str(candidate)
+                for candidate in allowed
+                if candidate not in SUPPORTED_FINGERPRINT_ALGORITHMS
+            }
         )
-        if unsafe:
-            problems.append("unsupported fingerprint algorithm: " + ", ".join(unsafe))
+        if unsupported:
+            problems.append(
+                "unsupported fingerprint algorithm: " + ", ".join(unsupported)
+            )
+        elif isinstance(algorithm, str) and algorithm not in allowed:
+            problems.append("fingerprint algorithm is outside the allowed set")
+
+    if not policy.get("require_binding"):
+        problems.append("certificate binding is not required")
 
     if not policy.get("revocation"):
         problems.append("no revocation mechanism")
@@ -209,50 +251,93 @@ def validate_policy(policy: dict) -> list[str]:
     return problems
 
 
-def bind_batch(requests: list[dict], store: dict, now: int) -> dict:
-    """Validate a batch of token and certificate pairs.
+def _batch_result(
+    subject: object, token_id: object, ok: bool, reason: str
+) -> dict:
+    return {
+        "subject": subject,
+        "token_id": token_id,
+        "ok": ok,
+        "reason": reason,
+    }
 
-    Each request is a mapping with claims and cert. Every request is checked
-    on its own and appears in the result list in request order. A request
-    that is revoked or whose certificate no longer matches the store is
-    rejected without affecting the other requests.
-    """
-    results: list[dict] = []
-    cached_fingerprint: str | None = None
 
-    for request in requests or []:
-        claims = request.get("claims") or {}
-        cert = request.get("cert") or {}
-        if cached_fingerprint is None:
-            cached_fingerprint = fingerprint(cert)
+def _evaluate_batch_request(request: object, store: dict, now: int) -> dict:
+    """Validate one request. Exceptions become failures so batches stay isolated."""
+    subject = None
+    token_id = None
+
+    try:
+        if not isinstance(request, dict):
+            raise ValueError("request must be a mapping")
+
+        claims = request.get("claims")
+        cert = request.get("cert")
+        if not isinstance(claims, dict) or not isinstance(cert, dict):
+            raise ValueError("request must carry claims and cert mappings")
 
         subject = claims.get("sub")
         token_id = claims.get("jti")
-        ok = _binding_matches(claims, cached_fingerprint)
-        reason = ""
 
-        if ok and not check_lifetime(claims, cert, now):
-            ok = False
-            reason = "binding is not consistent with token lifetime"
+        # Compute this request's fingerprint exactly once. Never cache it in a
+        # shared variable: each certificate has its own public key digest.
+        try:
+            expected_fingerprint = fingerprint(cert)
+        except (TypeError, ValueError):
+            return _batch_result(
+                subject, token_id, False, "binding check failed"
+            )
 
-        if ok:
-            record = (store or {}).get(subject) if isinstance(store, dict) else None
-            if record is not None:
-                if token_id in (record.get("revoked") or []):
-                    ok = False
-                    reason = "token revoked"
+        if not _binding_matches(claims, expected_fingerprint):
+            return _batch_result(
+                subject, token_id, False, "binding check failed"
+            )
 
-        if not ok and not reason:
-            reason = "binding check failed"
+        if not check_lifetime(claims, cert, now):
+            return _batch_result(
+                subject,
+                token_id,
+                False,
+                "binding is not consistent with token lifetime",
+            )
 
-        results.append(
-            {
-                "subject": subject,
-                "token_id": token_id,
-                "ok": ok,
-                "reason": reason,
-            }
+        record = store.get(subject) if isinstance(store, dict) else None
+        if isinstance(record, dict):
+            revoked = record.get("revoked")
+            if isinstance(revoked, (list, tuple, set, frozenset)):
+                if token_id in revoked:
+                    return _batch_result(
+                        subject, token_id, False, "token revoked"
+                    )
+
+            stored_fingerprint = record.get("fingerprint")
+            if not _constant_time_equal(
+                stored_fingerprint, expected_fingerprint
+            ):
+                return _batch_result(
+                    subject,
+                    token_id,
+                    False,
+                    "certificate does not match the stored binding",
+                )
+
+        return _batch_result(subject, token_id, True, "")
+
+    except Exception as exc:  # One malformed item must never sink its neighbors.
+        return _batch_result(
+            subject, token_id, False, "request error: " + str(exc)
         )
 
-    ok_count = sum(1 for item in results if item["ok"])
-    return {"results": results, "ok_count": ok_count, "all_ok": ok_count == len(results)}
+
+def bind_batch(requests: list[dict], store: dict, now: int) -> dict:
+    """Validate every request independently and preserve request order."""
+    results = [
+        _evaluate_batch_request(request, store, now)
+        for request in (requests or [])
+    ]
+    ok_count = sum(1 for result in results if result["ok"])
+    return {
+        "results": results,
+        "ok_count": ok_count,
+        "all_ok": ok_count == len(results),
+    }
